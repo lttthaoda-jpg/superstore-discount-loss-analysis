@@ -1,0 +1,243 @@
+---
+title: "retail sale"
+format: html
+editor: visual
+---
+
+```{r}
+install.packages(c("DBI", "odbc", "dplyr"))
+library(DBI)
+library(odbc)
+library(dplyr)
+
+con <- dbConnect(odbc::odbc(),
+                 Driver   = "ODBC Driver 17 for SQL Server",
+                 Server   = "Admin-PC\\SQLEXPRESS",
+                 Database = "retail sales 2",
+                 Trusted_Connection = "Yes")
+
+dbGetQuery(con, "select count(*) as n from dbo.Orders")   
+```
+
+```{r}
+library(dplyr)
+central <- orders %>%
+  filter(Region == "Central") %>%
+  mutate(
+    Loss         = as.integer(Profit < 0),   
+    Discount_pct = Discount * 100,          
+    Log_Sales    = log(Sales),            
+    Category     = factor(Category,
+                          levels = c("Furniture", "Office Supplies", "Technology"))
+  )
+
+nrow(central)     
+sum(central$Loss)  
+```
+
+```{r}
+# =====================================================================
+# Cách làm:
+#  - Mức giảm hòa vốn của một dòng = Profit / giá trước giảm + Discount
+#    (giảm vượt mức này thì dòng đó lỗ)
+#  - Mức này gần như cố định theo sản phẩm -> lấy 1 giá trị / sản phẩm
+#  - Tóm tắt theo nhóm: trung vị, phân vị 10% (P10), khoảng tin cậy 95%
+#    bằng bootstrap (lấy mẫu lại theo sản phẩm)
+# =====================================================================
+library(DBI)
+library(odbc)
+library(dplyr)
+con <- dbConnect(odbc::odbc(),
+                 Driver   = "ODBC Driver 17 for SQL Server",
+                 Server   = "Admin-PC\\SQLEXPRESS",
+                 Database = "retail sales 2",
+                 Trusted_Connection = "Yes")
+
+orders <- dbGetQuery(con, "
+  select Row_ID, Product_ID, Region, Category, Sub_Category,
+         Sales, Quantity, Discount, Profit
+  from dbo.Orders")
+dbDisconnect(con)
+
+central <- orders %>%
+  filter(Region == "Central") %>%
+  mutate(BE_Disc = Profit / (Sales / (1 - Discount)) + Discount)
+
+stopifnot(nrow(central) == 2335)
+
+be_prod <- central %>%
+  group_by(Category, Sub_Category, Product_ID) %>%
+  summarise(BE = median(BE_Disc), .groups = "drop")
+
+cat("Số sản phẩm Central:", nrow(be_prod), "\n")   
+
+summ_group <- function(x, B = 2000) {
+  set.seed(42)
+  bs <- replicate(B, {
+    s <- x[sample.int(length(x), replace = TRUE)]
+    c(quantile(s, 0.10, names = FALSE), median(s))
+  })
+  data.frame(
+    SoSP    = length(x),
+    P10     = quantile(x, 0.10, names = FALSE),
+    P10_lo  = quantile(bs[1, ], 0.025, names = FALSE),
+    P10_hi  = quantile(bs[1, ], 0.975, names = FALSE),
+    TrungVi = median(x),
+    TV_lo   = quantile(bs[2, ], 0.025, names = FALSE),
+    TV_hi   = quantile(bs[2, ], 0.975, names = FALSE),
+    DoLech  = sd(x)                       # mức phân tán giữa các sản phẩm
+  )
+}
+
+#THEO CATEGORY
+
+tbl_cat <- be_prod %>%
+  group_by(Category) %>%
+  group_modify(~ summ_group(.x$BE)) %>%
+  ungroup()
+
+cat("\nMức giảm hòa vốn theo Category (đơn vị: tỷ lệ, 0.26 = 26%):\n")
+print(tbl_cat %>% mutate(across(where(is.numeric) & !SoSP, ~ round(.x, 3))))
+
+
+# 5. THEO SUB-CATEGORY
+#    DuMau    : nhóm có >= 30 sản phẩm
+tbl_sub <- be_prod %>%
+  group_by(Category, Sub_Category) %>%
+  group_modify(~ summ_group(.x$BE)) %>%
+  ungroup() %>%
+  mutate(DuMau    = SoSP >= 30,
+         DongNhat = DoLech < 0.08) %>%
+  arrange(Category, TrungVi)
+
+cat("\nMức giảm hòa vốn theo Sub-Category:\n")
+print(tbl_sub %>% mutate(across(where(is.numeric) & !SoSP, ~ round(.x, 3))),
+      n = Inf, width = Inf)
+
+dir.create("output", showWarnings = FALSE)
+write.csv(tbl_cat, "output/breakeven_by_category.csv",     row.names = FALSE)
+write.csv(tbl_sub, "output/breakeven_by_subcategory.csv",  row.names = FALSE)
+```
+
+```{r}
+# MỐI QUAN HỆ GIỮA GIẢM GIÁ VÀ XÁC SUẤT LỖ CÓ KHÁC NHAU THEO QUY MÔ DÒNG HÀNG KHÔNG? (Central)
+# Quy mô = giá trị dòng hàng TRƯỚC giảm giá = Sales / (1 - Discount)
+#   (dùng log, và trừ trung bình để hệ số Discount đọc là "ở quy mô trung bình")
+# Model 1': Loss ~ Discount + Quy mô + Category
+# Model 2': Loss ~ Discount + Quy mô + Discount x Quy mô + Category
+
+library(DBI)
+library(odbc)
+library(dplyr)
+
+con <- dbConnect(odbc::odbc(),
+                 Driver   = "ODBC Driver 17 for SQL Server",
+                 Server   = "Admin-PC\\SQLEXPRESS",
+                 Database = "retail sales 2",
+                 Trusted_Connection = "Yes")
+
+orders <- dbGetQuery(con, "
+  select Row_ID, Product_ID, Region, Category, Sub_Category,
+         Sales, Quantity, Discount, Profit
+  from dbo.Orders")
+dbDisconnect(con)
+
+central <- orders %>%
+  filter(Region == "Central") %>%
+  mutate(
+    Loss         = as.integer(Profit < 0),
+    Discount_pct = Discount * 100,
+    Category     = factor(Category,
+                          levels = c("Furniture", "Office Supplies", "Technology")),
+    Gross        = Sales / (1 - Discount),            # giá trị trước giảm
+    Log_Gross    = log(Gross),
+    Log_Gross_c  = Log_Gross - mean(Log_Gross),       # quy mô (chính)
+    Log_Sales_c  = log(Sales) - mean(log(Sales)),     # quy mô sau giảm (đối chiếu)
+    Quantity_c   = Quantity - mean(Quantity),         # số lượng (đối chiếu)
+    BE_Disc      = Profit / Gross + Discount          # mức giảm hòa vốn của dòng
+  )
+
+stopifnot(nrow(central) == 2335, sum(central$Loss) == 747)
+cat("Kiểm tra dữ liệu: OK\n")
+
+
+cat("\nQuy mô dòng hàng trước giảm (USD), P10 / trung vị / P90:\n")
+print(round(quantile(central$Gross, c(0.10, 0.50, 0.90)), 1))
+
+
+probit <- function(formula) {
+  glm(formula, data = central, family = binomial(link = "probit"))
+}
+
+m1 <- probit(Loss ~ Discount_pct + Log_Gross_c + Category)
+m2 <- probit(Loss ~ Discount_pct * Log_Gross_c + Category)
+
+cat("\n=== Model 1' (không tương tác) ===\n")
+print(summary(m1))
+cat("\n=== Model 2' (có Discount x Quy mô) ===\n")
+print(summary(m2))
+
+cat("\nKiểm định LR: tương tác Discount x Quy mô có ý nghĩa không?\n")
+print(anova(m1, m2, test = "Chisq"))
+
+#AME 
+ame_m1 <- mean(dnorm(predict(m1, type = "link"))) * coef(m1)["Discount_pct"]
+cat("\nAME của Discount (Model 1', mỗi +1 điểm %):", round(ame_m1, 4), "\n")
+
+
+#ẢNH HƯỞNG CỦA DISCOUNT TẠI TỪNG QUY MÔ (AME theo quy mô, Model 2')
+#    Đặt mọi dòng ở cùng một quy mô, rồi lấy độ dốc trung bình của xác suất lỗ
+
+ame_at_size <- function(m, size_val, var = "Log_Gross_c", h = 0.5) {
+  d_hi <- central; d_lo <- central
+  d_hi[[var]] <- size_val
+  d_lo[[var]] <- size_val
+  d_hi$Discount_pct <- central$Discount_pct + h
+  d_lo$Discount_pct <- central$Discount_pct - h
+  mean((predict(m, d_hi, type = "response") -
+        predict(m, d_lo, type = "response")) / (2 * h))
+}
+
+qs <- quantile(central$Log_Gross_c, c(0.10, 0.50, 0.90))
+ame_size_tbl <- data.frame(
+  Quy_mo      = c("Nhỏ (P10)", "Trung vị", "Lớn (P90)"),
+  Gross_USD   = round(unname(exp(qs + mean(central$Log_Gross))), 0),
+  AME_Discount = round(unname(sapply(qs, function(q) ame_at_size(m2, q))), 4)
+)
+cat("\nAME của +1 điểm % discount tại từng quy mô (Model 2'):\n")
+print(ame_size_tbl)
+
+
+# KIỂM TRA ĐỘ NHẠY:
+cat("\nKiểm định LR tương tác Discount x Quy mô, theo từng thước đo:\n")
+for (s in c("Log_Gross_c", "Log_Sales_c", "Quantity_c")) {
+  f1 <- as.formula(paste("Loss ~ Discount_pct +", s, "+ Category"))
+  f2 <- as.formula(paste("Loss ~ Discount_pct *", s, "+ Category"))
+  a  <- anova(probit(f1), probit(f2), test = "Chisq")
+  cat(sprintf("  %-12s chi2 = %.3f   p = %.3f\n",
+              s, a$Deviance[2], a[["Pr(>Chi)"]][2]))
+}
+
+
+# QUY MÔ GẮN VỚI MỨC HÒA VỐN NHƯ THẾ NÀO? (hiểu cơ chế)
+cat("\nTương quan hạng (Spearman) giữa mức hòa vốn và quy mô:\n")
+cat("  Toàn Central, log giá trị trước giảm:",
+    round(cor(central$BE_Disc, central$Log_Gross, method = "spearman"), 3), "\n")
+print(central %>%
+        group_by(Category) %>%
+        summarise(rho = round(cor(BE_Disc, Log_Gross, method = "spearman"), 3),
+                  .groups = "drop"))
+cat("  Toàn Central, số lượng (Quantity):",
+    round(cor(central$BE_Disc, central$Quantity, method = "spearman"), 3), "\n")
+
+# Trong CÙNG một sản phẩm, mua nhiều hơn có đổi mức hòa vốn không?
+within <- central %>%
+  group_by(Product_ID) %>%
+  filter(dplyr::n() >= 2) %>%
+  mutate(dm = BE_Disc - mean(BE_Disc),
+         dq = Quantity - mean(Quantity)) %>%
+  ungroup()
+cat("  Trong cùng sản phẩm, tương quan (mức hòa vốn, số lượng):",
+    round(cor(within$dm, within$dq), 3),
+    " (", nrow(within), "dòng )\n")
+```
